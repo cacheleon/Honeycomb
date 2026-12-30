@@ -1,6 +1,7 @@
 use crate::board::{Board, Move, Piece};
 use crate::eval::evaluate;
 use crate::transposition::{Bound, Entry, TranspositionTable};
+use std::cmp::Reverse;
 use std::time::{Duration, Instant};
 const CHECKMATE_SCORE: i32 = 100_000;
 
@@ -139,11 +140,8 @@ fn move_order_score(board: &Board, mv: Move, preferred_move: Option<Move>) -> i3
 fn ordered_legal_moves(board: &mut Board, preferred: Option<Move>) -> Vec<Move> {
     let mut moves = board.generate_legal_moves();
 
-    moves.sort_unstable_by(|&a, &b| {
-        let score_a = move_order_score(board, a, preferred);
-        let score_b = move_order_score(board, b, preferred);
-        score_b.cmp(&score_a)
-    });
+    // Scores each move once. A comparison would score both moves again.
+    moves.sort_by_cached_key(|&mv| Reverse(move_order_score(board, mv, preferred)));
 
     moves
 }
