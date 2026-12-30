@@ -136,9 +136,9 @@ impl Board {
     pub fn clear_square(&mut self, square: u8) {
         let bit = !(1u64 << square);
 
-        for color in 0..2 {
-            for piece in 0..6 {
-                self.pieces[color][piece] &= bit;
+        for pieces in &mut self.pieces {
+            for squares in pieces {
+                *squares &= bit;
             }
         }
     }

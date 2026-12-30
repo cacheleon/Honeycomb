@@ -7,13 +7,13 @@ use crate::zobrist;
 impl Board {
     pub fn compute_hash(&self) -> u64 {
         let mut hash = 0u64;
-        for color_idx in 0..2 {
+        for (color_idx, pieces) in self.pieces.iter().enumerate() {
             let color = if color_idx == 0 {
                 Color::White
             } else {
                 Color::Black
             };
-            for piece_idx in 0..6 {
+            for (piece_idx, &squares) in pieces.iter().enumerate() {
                 let piece = match piece_idx {
                     0 => Piece::Pawn,
                     1 => Piece::Knight,
@@ -24,7 +24,7 @@ impl Board {
                     _ => unreachable!(),
                 };
 
-                let mut bb = self.pieces[color_idx][piece_idx];
+                let mut bb = squares;
                 while bb != 0 {
                     let square = bb.trailing_zeros() as u8;
                     bb &= bb - 1;
