@@ -1,0 +1,471 @@
+use Rust.std.rc.Rc
+
+enum Color deriving Copy, Eq, Debug
+  | White
+  | Black
+
+enum Piece deriving Copy, Eq, Debug
+  | Pawn
+  | Knight
+  | Bishop
+  | Rook
+  | Queen
+  | King
+
+/// Squares go from a1, which is 0, along each rank to h8, which is 63.
+struct Move deriving Copy, Eq, Debug
+  from: u8
+  to: u8
+  promotion: Piece?
+
+/// What it takes to go back to the position before a move.
+struct Undo deriving Copy
+  mv: Move
+  side: Color
+  piece: Piece
+  captured: (Piece, u8)?
+  castling: u8
+  en_passant: u8?
+  halfmoves: u32
+  fullmoves: u32
+  hash: u64
+
+const WHITE_KINGSIDE: u8 = 1
+const WHITE_QUEENSIDE: u8 = 2
+const BLACK_KINGSIDE: u8 = 4
+const BLACK_QUEENSIDE: u8 = 8
+
+const PIECES: Vector<Piece> = [.Pawn, .Knight, .Bishop, .Rook, .Queen, .King]
+
+const KNIGHT_STEPS: Vector<(i8, i8)> = [(1, 2), (2, 1), (-1, 2), (2, -1), (-2, 1), (1, -2), (-1, -2), (-2, -1)]
+const DIAGONALS: Vector<(i8, i8)> = [(1, 1), (1, -1), (-1, 1), (-1, -1)]
+const STRAIGHTS: Vector<(i8, i8)> = [(1, 0), (-1, 0), (0, 1), (0, -1)]
+const ALL_STEPS: Vector<(i8, i8)> = [(1, 1), (1, -1), (-1, 1), (-1, -1), (1, 0), (-1, 0), (0, 1), (0, -1)]
+
+const NOT_A: u64 = 0xFEFEFEFEFEFEFEFE
+const NOT_H: u64 = 0x7F7F7F7F7F7F7F7F
+
+impl Color
+  let opposite self = if self == .White then .Black else Color.White
+
+  let index self : usize = if self == .White then 0 else 1
+
+impl Piece
+  let index self : usize =
+    match self with
+      | .Pawn -> 0
+      | .Knight -> 1
+      | .Bishop -> 2
+      | .Rook -> 3
+      | .Queen -> 4
+      | .King -> 5
+
+let bit (square: u8) : u64 = 1 << u64.from square
+
+/// Is this square one of them?
+let has (squares: u64) (square: u8) = (squares && bit square) != 0
+
+let is_on_board (file: i8) (rank: i8) = file >= 0 && file < 8 && rank >= 0 && rank < 8
+
+let square_at (file: i8) (rank: i8) = u8.truncate_from (rank * 8 + file)
+
+let file_of (square: u8) = i8.truncate_from (square % 8)
+
+let rank_of (square: u8) = i8.truncate_from (square / 8)
+
+let first_of (squares: u64) = u8.truncate_from squares.trailing_zeros
+
+/// The squares of a bitboard, one after another.
+struct Squares
+  left: u64
+
+impl Iterator for Squares
+  type Item = u8
+
+  let next &mut self =
+    return None if self.left == 0
+    let square = first_of self.left
+    self.left = self.left && self.left - 1
+    Some square
+
+/// A random number for everything that a position can have. The hash of a position is all of its
+/// numbers in one, so a move only has to change a few of them.
+struct Keys deriving Debug
+  pieces: Vector<u64>
+  castling: Vector<u64>
+  black_moves: u64
+  en_passant: Vector<u64>
+
+impl Keys
+  let new () =
+    let mut state: u64 = 0x07072023
+
+    // SplitMix64
+    let numbers = fun (count: usize) ->
+      let mut all = []
+
+      for _ in 0..count
+        state = state +% 0x9E3779B97F4A7C15
+        let mut z = state
+        z = (z ^ (z >> 30)) *% 0xBF58476D1CE4E5B9
+        z = (z ^ (z >> 27)) *% 0x94D049BB133111EB
+        all.push (z ^ (z >> 31))
+
+      all
+
+    let pieces = numbers (2 * 6 * 64)
+    let castling = numbers 16
+    let sides = numbers 2
+    Self { pieces, castling, black_moves: sides[1], en_passant: numbers 65 }
+
+struct Board deriving Clone, Debug
+  /// Six bitboards for White, then six for Black.
+  pieces: Vector<u64>
+  side: Color
+  castling: u8
+  en_passant: u8?
+  halfmoves: u32
+  fullmoves: u32
+  hash: u64
+  keys: Rc<Keys>
+
+/// The hash follows from the rest, and a board that was put together by hand has none.
+impl Eq for Board
+  let eq &self other =
+    self.pieces == other.pieces
+      && self.side == other.side
+      && self.castling == other.castling
+      && self.en_passant == other.en_passant
+      && self.halfmoves == other.halfmoves
+      && self.fullmoves == other.fullmoves
+
+impl Board
+  let empty () =
+    Self {
+      pieces: Vector.filled 12 0,
+      side: .White,
+      castling: 0,
+      en_passant: None,
+      halfmoves: 0,
+      fullmoves: 1,
+      hash: 0,
+      keys: Rc.new Keys.new,
+    }
+
+  let start () =
+    Board.from_fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" |> .expect "this is right"
+
+  let from_fen (fen: &String) : Self? =
+    let fields = fen.words
+    let placement = try fields.get 0
+    let mut board = Board.empty
+    let ranks = placement.split "/" |> .collect
+    return None if ranks.len != 8
+
+    for (n, rank) in ranks.enumerate
+      let mut file: usize = 0
+
+      for c in rank.chars
+        return None if file > 7
+
+        if c >= '1' && c <= '8' then
+          file += try (c.to_digit |> .map usize.from)
+        else
+          let color = if c.is_uppercase then Color.White else Color.Black
+          let piece = try piece_of c.lower
+          board.put color piece (u8.truncate_from ((7 - n) * 8 + file))
+          file += 1
+
+      return None if file != 8
+
+    board.side = match try fields.get 1 with
+      | "w" -> .White
+      | "b" -> .Black
+      | _ -> return None
+
+    let castling = try fields.get 2
+
+    if castling != "-" then
+      for c in castling.chars
+        board.castling = board.castling || match c with
+          | 'K' -> WHITE_KINGSIDE
+          | 'Q' -> WHITE_QUEENSIDE
+          | 'k' -> BLACK_KINGSIDE
+          | 'q' -> BLACK_QUEENSIDE
+          | _ -> return None
+
+    let en_passant = try fields.get 3
+
+    if en_passant != "-" then
+      let square = try square_named en_passant
+      return None if square / 8 != 2 && square / 8 != 5
+      board.en_passant = Some square
+
+    board.halfmoves = try (fields.get 4 |> .unwrap_or &"0").parse.ok
+    board.fullmoves = try (fields.get 5 |> .unwrap_or &"1").parse.ok
+    board.hash = board.compute_hash
+    Some board
+
+  let of &self (color: Color) (piece: Piece) = self.pieces[color.index * 6 + piece.index]
+
+  /// The pieces of this kind of both sides.
+  let all_of &self (piece: Piece) = self.of .White piece || self.of .Black piece
+
+  let occupied_by &self (color: Color) : u64 =
+    let first = color.index * 6
+    self.pieces[first..first + 6].fold 0 (||)
+
+  let occupied &self = self.occupied_by .White || self.occupied_by .Black
+
+  let put &mut self (color: Color) (piece: Piece) (square: u8) =
+    let squares = &mut self.pieces[color.index * 6 + piece.index]
+    squares = squares || bit square
+
+  let take &mut self (color: Color) (piece: Piece) (square: u8) =
+    let squares = &mut self.pieces[color.index * 6 + piece.index]
+    squares = squares && !(bit square)
+
+  let piece_at &self (color: Color) (square: u8) : Piece? =
+    for piece in PIECES
+      return Some piece if has (self.of color piece) square
+    None
+
+  let piece_key &self (color: Color) (piece: Piece) (square: u8) =
+    self.keys.pieces[(color.index * 6 + piece.index) * 64 + usize.from square]
+
+  let compute_hash &self =
+    let mut hash = self.keys.castling[usize.from self.castling]
+
+    for color in [Color.White, .Black]
+      for piece in PIECES
+        for square in Squares { left: self.of color piece }
+          hash = hash ^ self.piece_key color piece square
+
+    if self.side == .Black then hash = hash ^ self.keys.black_moves
+    if let Some square = self.en_passant then hash = hash ^ self.keys.en_passant[usize.from square]
+    hash
+
+  let make &mut self (mv: Move) : Undo =
+    let (us, them) = (self.side, self.side.opposite)
+    let piece = self.piece_at us mv.from |> .expect "a move has to start on a piece of the side to move"
+    let is_pawn = piece == .Pawn
+    let distance = if mv.to > mv.from then mv.to - mv.from else mv.from - mv.to
+    let there = self.piece_at them mv.to
+    let is_en_passant = is_pawn && self.en_passant == Some mv.to && mv.from % 8 != mv.to % 8 && there.is_none
+
+    let captured =
+      if is_en_passant then
+        Some (Piece.Pawn, if us == .White then mv.to - 8 else mv.to + 8)
+      else
+        there.map fun piece -> (piece, mv.to)
+
+    let undo =
+      Undo {
+        mv,
+        side: us,
+        piece,
+        captured,
+        castling: self.castling,
+        en_passant: self.en_passant,
+        halfmoves: self.halfmoves,
+        fullmoves: self.fullmoves,
+        hash: self.hash,
+      }
+
+    let mut hash = self.hash ^ self.keys.black_moves ^ self.keys.castling[usize.from self.castling]
+    if let Some square = self.en_passant then hash = hash ^ self.keys.en_passant[usize.from square]
+
+    if piece == .King then
+      self.castling = self.castling && (if us == .White then 12 else 3)
+
+    self.castling = self.castling && still_allowed mv.from && still_allowed mv.to
+    hash = hash ^ self.keys.castling[usize.from self.castling]
+    hash = hash ^ self.piece_key us piece mv.from
+    self.take us piece mv.from
+
+    if let Some (piece, square) = captured then
+      hash = hash ^ self.piece_key them piece square
+      self.take them piece square
+
+    let placed = mv.promotion.unwrap_or piece
+    hash = hash ^ self.piece_key us placed mv.to
+    self.put us placed mv.to
+
+    if piece == .King && distance == 2 then
+      let (from, to) = rook_beside mv.to
+      hash = hash ^ self.piece_key us .Rook from ^ self.piece_key us .Rook to
+      self.take us .Rook from
+      self.put us .Rook to
+
+    self.en_passant = None
+
+    if is_pawn && distance == 16 then
+      let square = (mv.from + mv.to) / 2
+      hash = hash ^ self.keys.en_passant[usize.from square]
+      self.en_passant = Some square
+
+    self.halfmoves = if is_pawn || captured.is_some then 0 else self.halfmoves + 1
+    if us == .Black then self.fullmoves += 1
+    self.side = them
+    self.hash = hash
+    undo
+
+  let unmake &mut self (undo: Undo) =
+    let mv = undo.mv
+    let us = undo.side
+    self.take us (mv.promotion.unwrap_or undo.piece) mv.to
+    self.put us undo.piece mv.from
+    if let Some (piece, square) = undo.captured then self.put us.opposite piece square
+
+    if undo.piece == .King && (mv.to == mv.from + 2 || mv.from == mv.to + 2) then
+      let (from, to) = rook_beside mv.to
+      self.take us .Rook to
+      self.put us .Rook from
+
+    self.side = us
+    self.castling = undo.castling
+    self.en_passant = undo.en_passant
+    self.halfmoves = undo.halfmoves
+    self.fullmoves = undo.fullmoves
+    self.hash = undo.hash
+
+  let in_check &self (color: Color) =
+    let king = self.of color .King
+    king != 0 && self.is_attacked (first_of king) color.opposite
+
+  let is_attacked &self (square: u8) (by: Color) =
+    let pawns = self.of by .Pawn
+
+    let by_pawns = match by with
+      | .White -> ((pawns && NOT_A) <<% 7) || ((pawns && NOT_H) <<% 9)
+      | .Black -> ((pawns && NOT_H) >> 7) || ((pawns && NOT_A) >> 9)
+
+    return true if has by_pawns square
+    let occupied = self.occupied
+    let queens = self.of by .Queen
+
+    is_a_step_away square KNIGHT_STEPS (self.of by .Knight)
+      || is_a_step_away square ALL_STEPS (self.of by .King)
+      || is_seen square DIAGONALS occupied (self.of by .Bishop || queens)
+      || is_seen square STRAIGHTS occupied (self.of by .Rook || queens)
+
+let is_a_step_away (square: u8) (steps: &Vector<(i8, i8)>) (pieces: u64) =
+  let (file, rank) = (file_of square, rank_of square)
+  steps.any fun (df, dr) -> is_on_board (file + df) (rank + dr) && has pieces (square_at (file + df) (rank + dr))
+
+/// Is one of these pieces the first thing in one of the directions?
+let is_seen (square: u8) (directions: &Vector<(i8, i8)>) (occupied: u64) (pieces: u64) =
+  for (df, dr) in directions
+    let (mut file, mut rank) = (file_of square + df, rank_of square + dr)
+
+    while is_on_board file rank
+      let here = square_at file rank
+
+      if has occupied here then
+        return true if has pieces here
+        break
+
+      file += df
+      rank += dr
+
+  false
+
+/// What a move from or to this square leaves of the castling rights.
+let still_allowed (square: u8) : u8 =
+  match square with
+    | 0 -> 13
+    | 7 -> 14
+    | 56 -> 7
+    | 63 -> 11
+    | _ -> 15
+
+/// From where to where the rook goes when the king castles to this square.
+let rook_beside (king: u8) : (u8, u8) = if king % 8 == 6 then (king + 1, king - 1) else (king - 2, king + 1)
+
+let piece_of (letter: char) : Piece? =
+  match letter with
+    | 'p' -> Some .Pawn
+    | 'n' -> Some .Knight
+    | 'b' -> Some .Bishop
+    | 'r' -> Some .Rook
+    | 'q' -> Some .Queen
+    | 'k' -> Some .King
+    | _ -> None
+
+/// The number of a square such as `e4`.
+let square_named (name: &String) : u8? =
+  match name.bytes with
+    | [file, rank] when file >= 'a' && file <= 'h' && rank >= '1' && rank <= '8' -> Some ((rank - 49) * 8 + file - 97)
+    | _ -> None
+
+/// A board with only these pieces, and White to move.
+let board_with (pieces: &Vector<(Color, Piece, u8)>) =
+  let mut board = Board.empty
+
+  for (color, piece, square) in pieces
+    board.put color piece square
+
+  board
+
+#[test]
+let sees_every_kind_of_check () =
+  let e1 = (Color.White, Piece.King, 4)
+
+  for (attacker, square) in [(Piece.Rook, 60), (.Pawn, 11), (.Knight, 21), (.King, 12), (.Bishop, 31), (.Queen, 31), (.Queen, 60)]
+    assert (board_with [e1, (.Black, attacker, square)]).in_check .White
+
+  assert (board_with [(.Black, .King, 60), (.White, .Pawn, 51)]).in_check .Black
+
+#[test]
+let a_piece_in_the_way_stops_a_check () =
+  let e1 = (Color.White, Piece.King, 4)
+  assert !(board_with [e1, (.White, .Pawn, 12), (.Black, .Rook, 60)]).in_check .White
+  assert !(board_with [e1, (.White, .Pawn, 13), (.Black, .Bishop, 31)]).in_check .White
+
+#[test]
+let pawns_do_not_attack_across_the_edge () =
+  assert !(board_with [(.Black, .King, 15), (.White, .Pawn, 8)]).in_check .Black
+
+#[test]
+let reads_a_position () =
+  let mut expected = board_with [(.White, .King, 4), (.Black, .King, 60), (.White, .Pawn, 28)]
+  expected.side = .Black
+  expected.en_passant = Some 20
+  expected.halfmoves = 7
+  expected.fullmoves = 23
+  assert Board.from_fen "4k3/8/8/8/4P3/8/8/4K3 b - e3 7 23" == Some expected
+
+#[test]
+let the_clocks_can_be_left_out () =
+  let board = Board.from_fen "4k3/8/8/8/8/8/8/4K3 w - -" |> .unwrap
+  assert (board.halfmoves, board.fullmoves) == (0, 1)
+
+#[test]
+let refuses_a_wrong_position () =
+  for fen in [
+    "",
+    "8/8/8/8/8/8/8/8 w -",
+    "8/8/8/8/8/8/8/X7 w - - 0 1",
+    "8/8/8/8/8/8/8/8 x - - 0 1",
+    "8/8/8/8/8/8/8/8 w A - 0 1",
+    "8/8/8/8/8/8/8/8 w - i3 0 1",
+    "8/8/8/8/8/8/8/8 w - e4 0 1",
+    "8/8/8/8/8/8/8/8 w - - nope 1",
+    "8/8/8/8/8/8/8/8 w - - 0 -1",
+    "7/8/8/8/8/8/8/8 w - - 0 1",
+    "88/8/8/8/8/8/8/8 w - - 0 1",
+    "8/8/8/8/8/8/8 w - - 0 1",
+    "8/8/8/8/8/8/8/8/8 w - - 0 1",
+    "8/8/8/8/8/8/8/7 w - - 0 1",
+  ]
+    assert (Board.from_fen fen).is_none
+
+#[test]
+let the_hash_tells_positions_apart () =
+  let hash_of (rest: &String) = (Board.from_fen "4k3/8/8/8/8/8/8/4K3 #{rest} 0 1" |> .unwrap).hash
+  let white = hash_of "w - -"
+  assert white != hash_of "b - -"
+  assert white != hash_of "w K -"
+  assert white != hash_of "w - e3"
+  // The numbers are those of the Rust Honeycomb.
+  assert Board.start.hash == 0x4997C99CA823EABF

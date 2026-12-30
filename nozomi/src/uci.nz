@@ -1,0 +1,139 @@
+/// The protocol between a chess program and an engine.
+use Crate.Board.{Board, Move}
+use Crate.Moves.legal_moves
+use Crate.Search.{Report, Search}
+use Crate.Table.{MAX_MEGABYTES, MIN_MEGABYTES, Table}
+
+const MAX_DEPTH: u32 = 64
+const DEFAULT_MEGABYTES: usize = 16
+/// Time that is lost on the way, in milliseconds.
+const OVERHEAD: u64 = 200
+
+/// Answers the lines that `ask` gives, until there are no more.
+let run (ask: () -> String?) (say: String -> ()) =
+  let mut board = Board.start
+  let mut search = Search.new (Table.of_megabytes DEFAULT_MEGABYTES |> .expect "a right size") (secs 1)
+
+  while true
+    let Some line = ask () else break
+
+    match line.words with
+      | ["uci"] ->
+        say "id name honeycombee"
+        say "id author Leon Mamic, Zoe Posokhova"
+        say "option name Hash type spin default #{DEFAULT_MEGABYTES} min #{MIN_MEGABYTES} max #{MAX_MEGABYTES}"
+        say "uciok"
+      | ["isready"] -> say "readyok"
+      | ["ucinewgame"] ->
+        board = Board.start
+        search.table.clear
+      | ["setoption", "name", name, "value", value, ..] when name.eq_ignore_case "Hash" ->
+        match value.parse.ok.and_then Table.of_megabytes with
+          | Some table -> search.table = table
+          | None -> eprint "invalid Hash size: it can be #{MIN_MEGABYTES} to #{MAX_MEGABYTES} MB"
+      | ["position", ..position] ->
+        match read_position position with
+          | Ok new -> board = new
+          | Err why -> eprint why
+      | ["go", ..fields] ->
+        let depth = number_after fields "depth" |> .map (fun n -> u32.truncate_from (n.min 64)) |> .unwrap_or MAX_DEPTH
+        let best = search.best_move &mut board depth (time_limit board fields) fun report -> tell report say
+        say "bestmove #{best.map uci |> .unwrap_or "0000"}"
+      | ["quit"] -> break
+      | _ -> ()
+
+let tell (report: Report) (say: String -> ()) =
+  let score = if report.score.abs < 100_000 then " score cp #{report.score}" else ""
+  let time = "nps #{report.nodes_per_second} time #{report.elapsed.as_millis} hashfull #{report.fullness}"
+  say "info depth #{report.depth} nodes #{report.nodes} #{time}#{score}"
+  say "info string tthits #{report.table_hits}"
+  say "info string qnodes #{report.quiet_nodes}"
+
+/// `startpos` or `fen …`, and then the moves from there.
+let read_position (fields: &[&String]) : Result<Board, String> =
+  let end = fields.position (_ == "moves") |> .unwrap_or fields.len
+
+  let board = match fields[..end] with
+    | ["startpos"] -> Some Board.start
+    | ["fen", ..fen] when fen.len == 6 -> Board.from_fen (fen.join " ")
+    | _ -> None
+
+  let Some mut board = move board else fail "invalid UCI position"
+
+  for text in fields[end..].skip 1
+    let Some mv = read_move &mut board text else fail "invalid UCI move: #{text}"
+    _ = board.make mv
+
+  Ok board
+
+let read_move (board: &mut Board) (text: &String) : Move? =
+  legal_moves &mut board |> .find fun mv -> uci mv == text
+
+/// A move such as `e2e4`, or `e7e8q`.
+let uci (mv: Move) =
+  let promotion = match mv.promotion with
+    | Some .Queen -> "q"
+    | Some .Rook -> "r"
+    | Some .Bishop -> "b"
+    | Some .Knight -> "n"
+    | _ -> ""
+
+  "#{square mv.from}#{square mv.to}#{promotion}"
+
+let square (n: u8) = "#{char.from (97 + n % 8)}#{n / 8 + 1}"
+
+let number_after (fields: &[&String]) (name: &String) : u64? =
+  let at = try fields.position (_ == name)
+  (try fields.get (at + 1)).parse.ok
+
+/// A thirtieth of the time that is left, and most of what comes back with each move.
+let time_limit (board: &Board) (fields: &[&String]) : Duration =
+  let (time, increment) = if board.side == .White then ("wtime", "winc") else ("btime", "binc")
+  let Some left = number_after fields time else return secs 1
+  let wanted = left / 30 + (number_after fields increment |> .unwrap_or 0) * 3 / 4
+  millis (wanted.clamp 1 (left.saturating_sub OVERHEAD |> .max 1))
+
+/// What the engine answers to these lines.
+let answers (lines: &String) : Vector<String> =
+  let mut left = lines.lines.map .clone |> .reversed
+  let mut said = []
+  run (fun () -> left.pop) (fun line -> said.push line)
+  said
+
+/// The number after a name in a line such as `info depth 1 nodes 21`.
+let number_in (line: &String) (name: &String) = number_after line.words name |> .unwrap
+
+#[test]
+let speaks_uci () =
+  let said = answers "uci\nsetoption name Hash value 1\nisready\nposition startpos\ngo depth 2\ngo depth 2\nquit\nisready"
+  assert said.contains "uciok"
+  assert said.contains "option name Hash type spin default 16 min 1 max 6144"
+  assert (said.filter (_ == "readyok")).count == 1
+  assert (said.filter (.starts_with "bestmove ")).count == 2
+  let depths = said.filter (.starts_with "info depth ") |> .map (fun line -> number_in line "depth") |> .collect
+  assert depths == [1, 2, 1, 2]
+  let hits = said.filter (.starts_with "info string tthits ") |> .map (fun line -> number_in line "tthits") |> .collect
+  assert hits[3] > 0
+
+#[test]
+let answers_with_a_legal_move () =
+  let said = answers "position startpos moves e2e4 e7e5\ngo depth 1"
+  let best = said.last.unwrap.strip_prefix "bestmove " |> .unwrap
+  let mut board = read_position ["startpos", "moves", "e2e4", "e7e5"] |> .unwrap
+  assert (read_move &mut board best).is_some
+
+#[test]
+let a_wrong_position_changes_nothing () =
+  assert (read_position ["startpos", "moves", "e2e5"]).is_err
+  assert (read_position ["fen", "8/8", "w"]).is_err
+
+#[test]
+let plans_its_time () =
+  let mut board = Board.start
+  let fields = "wtime 300000 btime 10000 winc 3000 binc 2000".words
+  assert time_limit board fields == millis 12_250
+  board.side = .Black
+  assert time_limit board fields == millis 1833
+  board.side = .White
+  assert time_limit board ["wtime", "100", "winc", "10000"] == millis 1
+  assert time_limit board ["depth", "7"] == secs 1

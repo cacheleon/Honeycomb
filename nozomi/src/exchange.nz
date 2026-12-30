@@ -1,0 +1,108 @@
+/// What an exchange on one square wins or loses.
+use Crate.Board.{
+  ALL_STEPS,
+  Board,
+  DIAGONALS,
+  KNIGHT_STEPS,
+  Move,
+  NOT_A,
+  NOT_H,
+  PIECES,
+  Piece,
+  STRAIGHTS,
+}
+use Crate.Board.{bit, file_of, first_of, has, is_on_board, rank_of, square_at}
+
+let worth (piece: Piece) : i32 =
+  match piece with
+    | .Pawn -> 100
+    | .Knight | .Bishop -> 300
+    | .Rook -> 500
+    | .Queen -> 900
+    | .King -> 20_000
+
+/// Does this move win at least so much, if both sides take back with their cheapest piece?
+let wins (board: &Board) (mv: Move) (least: i32) : bool =
+  let us = board.side
+  let mut side = us.opposite
+  let Some moving = board.piece_at us mv.from else return false
+
+  let victim = match board.piece_at side mv.to with
+    | Some piece -> worth piece
+    | None when mv.promotion.is_some -> 0
+    | None -> return least <= 0
+
+  let mut balance = victim - least
+  return false if balance < 0
+  balance -= worth moving
+  return true if balance >= 0
+  let mut occupied = board.occupied ^ bit mv.from ^ bit mv.to
+  let mut attackers = attackers_of board mv.to occupied && occupied
+
+  while true
+    let theirs = attackers && board.occupied_by side
+    break if theirs == 0
+    let piece = PIECES.find (fun piece -> (theirs && board.all_of piece) != 0) |> .expect "one of them attacks"
+    occupied = occupied ^ bit (first_of (theirs && board.all_of piece))
+
+    // Another piece may have stood behind this one.
+    if piece == .Pawn || piece == .Bishop || piece == .Queen then
+      attackers = attackers || (reach mv.to DIAGONALS occupied && diagonal_pieces board)
+    if piece == .Rook || piece == .Queen then
+      attackers = attackers || (reach mv.to STRAIGHTS occupied && straight_pieces board)
+
+    attackers = attackers && occupied
+    side = side.opposite
+    balance = -balance - 1 - worth piece
+
+    if balance >= 0 then
+      // A king can't take what is still defended.
+      if piece == .King && (attackers && board.occupied_by side) != 0 then side = side.opposite
+      break
+
+    break if piece == .King
+
+  us != side
+
+let diagonal_pieces (board: &Board) = board.all_of .Bishop || board.all_of .Queen
+
+let straight_pieces (board: &Board) = board.all_of .Rook || board.all_of .Queen
+
+/// The pieces of both sides that attack a square.
+let attackers_of (board: &Board) (square: u8) (occupied: u64) : u64 =
+  let here = bit square
+  let white_pawns = ((here && NOT_H) >> 9) || ((here && NOT_A) >> 7)
+  let black_pawns = ((here && NOT_A) <<% 9) || ((here && NOT_H) <<% 7)
+
+  (white_pawns && board.of .White .Pawn)
+    || (black_pawns && board.of .Black .Pawn)
+    || (around square KNIGHT_STEPS && board.all_of .Knight)
+    || (around square ALL_STEPS && board.all_of .King)
+    || (reach square DIAGONALS occupied && diagonal_pieces board)
+    || (reach square STRAIGHTS occupied && straight_pieces board)
+
+/// The squares that are one step away.
+let around (square: u8) (steps: &Vector<(i8, i8)>) : u64 =
+  let mut squares = 0
+
+  for (df, dr) in steps
+    let (file, rank) = (file_of square + df, rank_of square + dr)
+    if is_on_board file rank then squares = squares || bit (square_at file rank)
+
+  squares
+
+/// The squares up to the first piece in each direction, with that one.
+let reach (square: u8) (directions: &Vector<(i8, i8)>) (occupied: u64) : u64 =
+  let mut squares = 0
+
+  for (df, dr) in directions
+    let (mut file, mut rank) = (file_of square + df, rank_of square + dr)
+
+    while is_on_board file rank
+      let here = square_at file rank
+      squares = squares || bit here
+      break if has occupied here
+      file += df
+      rank += dr
+
+  squares

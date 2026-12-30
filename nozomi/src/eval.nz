@@ -1,0 +1,22 @@
+use Crate.Board.{Board, Piece}
+
+const VALUES: Vector<(Piece, i32)> = [(.Pawn, 100), (.Knight, 320), (.Bishop, 330), (.Rook, 500), (.Queen, 900)]
+
+/// How much better the side to move stands, in hundredths of a pawn.
+let evaluate (board: &Board) : i32 =
+  let us = board.side
+  let mut score = 0
+
+  for (piece, value) in VALUES
+    score += (count (board.of us piece) - count (board.of us.opposite piece)) * value
+
+  score
+
+let count (squares: u64) = i32.truncate_from squares.count_ones
+
+#[test]
+let the_score_is_for_the_side_to_move () =
+  let mut board = Board.from_fen "8/8/8/8/8/8/8/3Q4 w - - 0 1" |> .unwrap
+  assert evaluate board == 900
+  board.side = .Black
+  assert evaluate board == -900

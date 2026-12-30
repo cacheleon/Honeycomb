@@ -1,0 +1,243 @@
+use Crate.Board.{
+  ALL_STEPS,
+  Board,
+  DIAGONALS,
+  KNIGHT_STEPS,
+  Move,
+  Piece,
+  STRAIGHTS,
+  Squares,
+}
+use Crate.Board.{
+  BLACK_KINGSIDE,
+  BLACK_QUEENSIDE,
+  WHITE_KINGSIDE,
+  WHITE_QUEENSIDE,
+}
+use Crate.Board.{file_of, has, is_on_board, rank_of, square_at}
+
+/// All moves that don't leave the king in check.
+let legal_moves (board: &mut Board) : Vector<Move> =
+  let us = board.side
+  let mut moves = pseudo_legal_moves board
+
+  moves.retain fun mv ->
+    let undo = board.make mv
+    let is_legal = !board.in_check us
+    board.unmake undo
+    is_legal
+
+  moves
+
+/// The number of positions after so many moves.
+let perft (board: &mut Board) (depth: u32) : u64 =
+  return 1 if depth == 0
+  let us = board.side
+  let mut nodes = 0
+
+  for mv in pseudo_legal_moves board
+    let undo = board.make mv
+    if !board.in_check us then nodes += perft &mut board (depth - 1)
+    board.unmake undo
+
+  nodes
+
+/// All moves by the way the pieces move. Some may leave the king in check.
+let pseudo_legal_moves (board: &Board) : Vector<Move> =
+  let mut moves = []
+  let own = board.occupied_by board.side
+  let enemy = board.occupied_by board.side.opposite
+  // The king is never captured.
+  let king = board.of board.side.opposite .King
+  let blocked = own || king
+  pawn_moves board (own || enemy) (enemy && !king) &mut moves
+  steps board .Knight KNIGHT_STEPS blocked &mut moves
+  slides board .Bishop DIAGONALS blocked enemy &mut moves
+  slides board .Rook STRAIGHTS blocked enemy &mut moves
+  slides board .Queen ALL_STEPS blocked enemy &mut moves
+  steps board .King ALL_STEPS blocked &mut moves
+  castles board (own || enemy) &mut moves
+  moves
+
+let plain (from: u8) (to: u8) = Move { from, to, promotion: None }
+
+let pawn_moves (board: &Board) (occupied: u64) (enemy: u64) (moves: &mut Vector<Move>) =
+  let us = board.side
+  let (forward, start): (i8, i8) = if us == .White then (1, 1) else (-1, 6)
+
+  for from in Squares { left: board.of us .Pawn }
+    let (file, rank) = (file_of from, rank_of from)
+    let next = rank + forward
+    continue if next < 0 || next > 7
+    let to = square_at file next
+
+    if !has occupied to then
+      push_pawn_move from to &mut moves
+
+      if rank == start then
+        let far = square_at file (next + forward)
+        if !has occupied far then moves.push (plain from far)
+
+    for side in [-1, 1]
+      continue if !is_on_board (file + side) next
+      let to = square_at (file + side) next
+
+      if has enemy to then
+        push_pawn_move from to &mut moves
+      else if board.en_passant == Some to && has (board.of us.opposite .Pawn) (square_at (file + side) rank) then
+        moves.push (plain from to)
+
+let push_pawn_move (from: u8) (to: u8) (moves: &mut Vector<Move>) =
+  if to < 8 || to >= 56 then
+    for piece in [Piece.Queen, .Rook, .Bishop, .Knight]
+      moves.push (Move { from, to, promotion: Some piece })
+  else
+    moves.push (plain from to)
+
+/// Moves of a knight or a king: one step, whatever is in between.
+let steps (board: &Board) (piece: Piece) (steps: &Vector<(i8, i8)>) (blocked: u64) (moves: &mut Vector<Move>) =
+  for from in Squares { left: board.of board.side piece }
+    for (df, dr) in steps
+      let (file, rank) = (file_of from + df, rank_of from + dr)
+      continue if !is_on_board file rank
+      let to = square_at file rank
+      if !has blocked to then moves.push (plain from to)
+
+/// Moves of a bishop, a rook or a queen: as far as nothing is in the way.
+let slides (board: &Board) (piece: Piece) (directions: &Vector<(i8, i8)>) (blocked: u64) (enemy: u64) (moves: &mut Vector<Move>) =
+  for from in Squares { left: board.of board.side piece }
+    for (df, dr) in directions
+      let (mut file, mut rank) = (file_of from + df, rank_of from + dr)
+
+      while is_on_board file rank
+        let to = square_at file rank
+        break if has blocked to
+        moves.push (plain from to)
+        break if has enemy to
+        file += df
+        rank += dr
+
+let castles (board: &Board) (occupied: u64) (moves: &mut Vector<Move>) =
+  let us = board.side
+  return if board.in_check us
+
+  let (home, kingside, queenside): (u8, u8, u8) =
+    if us == .White then (4, WHITE_KINGSIDE, WHITE_QUEENSIDE) else (60, BLACK_KINGSIDE, BLACK_QUEENSIDE)
+
+  return if !has (board.of us .King) home
+  let rooks = board.of us .Rook
+  let is_free (square: u8) = !has occupied square
+  let is_safe (square: u8) = !board.is_attacked square us.opposite
+
+  if (board.castling && kingside) != 0
+    && has rooks (home + 3)
+    && is_free (home + 1)
+    && is_free (home + 2)
+    && is_safe (home + 1)
+    && is_safe (home + 2) then
+    moves.push (plain home (home + 2))
+
+  if (board.castling && queenside) != 0
+    && has rooks (home - 4)
+    && is_free (home - 1)
+    && is_free (home - 2)
+    && is_free (home - 3)
+    && is_safe (home - 1)
+    && is_safe (home - 2) then
+    moves.push (plain home (home - 2))
+
+#[test]
+let counts_the_positions_from_the_start () =
+  let mut board = Board.start
+  let start = board.clone
+
+  for (depth, positions) in [(1, 20), (2, 400), (3, 8902), (4, 197_281)]
+    assert perft &mut board depth == positions
+
+  assert board == start
+
+/// Makes the move and takes it back, and gives the board as it was in between.
+let after (board: &mut Board) (mv: Move) =
+  let before = board.clone
+  assert (legal_moves &mut board).contains mv
+  let undo = board.make mv
+  let made = board.clone
+  assert made.hash == made.compute_hash
+  board.unmake undo
+  assert *board == before
+  assert board.hash == before.hash
+  made
+
+#[test]
+let castles_on_both_sides () =
+  for (side, from, to, rook_from, rook_to) in [("w", 4, 6, 7, 5), ("w", 4, 2, 0, 3), ("b", 60, 62, 63, 61), ("b", 60, 58, 56, 59)]
+    let mut board = Board.from_fen "r3k2r/8/8/8/8/8/8/R3K2R #{side} KQkq - 0 1" |> .unwrap
+    let us = board.side
+    let made = after &mut board (plain from to)
+    assert made.piece_at us to == Some .King
+    assert made.piece_at us rook_to == Some .Rook
+    assert (made.piece_at us rook_from).is_none
+
+#[test]
+let does_not_castle_through_an_attack () =
+  let mut board = Board.from_fen "4kr2/8/8/8/8/8/8/4K2R w K - 0 1" |> .unwrap
+  assert !(legal_moves &mut board).contains (plain 4 6)
+
+#[test]
+let promotes_to_four_pieces () =
+  for (fen, from, to) in [("k7/4P3/8/8/8/8/8/4K3 w - - 0 1", 52, 60), ("4k3/8/8/8/8/8/4p3/K7 b - - 0 1", 12, 4)]
+    let mut board = Board.from_fen fen |> .unwrap
+    let us = board.side
+    let moves = legal_moves &mut board
+    assert (moves.filter fun mv -> mv.from == from && mv.to == to).count == 4
+
+    for piece in [Piece.Queen, .Rook, .Bishop, .Knight]
+      let made = after &mut board (Move { from, to, promotion: Some piece })
+      assert made.piece_at us to == Some piece
+      assert made.of us .Pawn == 0
+
+#[test]
+let captures_en_passant () =
+  for (fen, from, to, captured) in [("4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1", 36, 43, 35), ("4k3/8/8/8/3Pp3/8/8/4K3 b - d3 0 1", 28, 19, 27)]
+    let mut board = Board.from_fen fen |> .unwrap
+    let us = board.side
+    let made = after &mut board (plain from to)
+    assert made.piece_at us to == Some .Pawn
+    assert (made.piece_at us.opposite captured).is_none
+
+#[test]
+let en_passant_can_not_open_a_check () =
+  let mut board = Board.from_fen "k7/8/8/r4pPK/8/8/8/8 w - f6 0 1" |> .unwrap
+  assert !(legal_moves &mut board).contains (plain 38 45)
+
+#[test]
+let the_hash_follows_every_move () =
+  for fen in [
+    "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1",
+    "r3k2r/8/8/8/8/8/8/R3K2R w KQkq - 0 1",
+    "4k3/8/8/3pP3/8/8/8/4K3 w - d6 0 1",
+    "r3k3/P7/8/8/8/8/8/4K3 w - - 0 1",
+    "4k2r/8/8/8/8/8/1B6/4K3 w k - 0 1",
+  ]
+    let mut board = Board.from_fen fen |> .unwrap
+
+    for mv in legal_moves &mut board
+      _ = after &mut board mv
+
+#[test]
+let a_line_can_be_taken_back () =
+  let mut board = Board.start
+  let start = board.clone
+  let mut undos = []
+
+  for mv in [plain 12 28, plain 52 36, plain 6 21, plain 57 42]
+    assert (legal_moves &mut board).contains mv
+    undos.push (board.make mv)
+    assert board.hash == board.compute_hash
+
+  while true
+    let Some undo = undos.pop else break
+    board.unmake undo
+    assert board.hash == board.compute_hash
+
+  assert board == start

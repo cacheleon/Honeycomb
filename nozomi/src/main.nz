@@ -1,0 +1,12 @@
+mod Board
+mod Eval
+mod Exchange
+mod Moves
+mod Search
+mod Table
+mod Uci
+
+use Crate.Uci
+
+/// Honeycomb, a chess engine that speaks UCI.
+let main () = Uci.run (fun () -> Io.read_line) (fun line -> print line)
